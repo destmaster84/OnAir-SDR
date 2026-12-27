@@ -3,6 +3,7 @@
 
 // IQ sample sources: HackRF, recorded file, built-in synthetic DVB-T2-like signal.
 #pragma once
+#include <cstdint>
 #include <functional>
 #include <cstdio>
 #include "dect2/common/ring.h"
@@ -276,6 +277,11 @@ public:
     virtual bool basebandOnly() const { return false; }   // true: a sound card, an IQ file or the network takes the signal as made, so the mode needs only its own bandwidth as a sample rate, not a radio's minimum
     virtual bool anyRate() const { return false; }   // true: the other end runs at whatever rate its user set (SimTX), so no mode minimum applies: below its working rate the signal is made there and resampled down
     virtual bool takesIq() const { return true; }   // false: the samples are not what goes out (a Hamlib rig is keyed, its audio comes from elsewhere), so the mode's tuning offset must not move its frequency
+    // Timed transmission (a single-frequency network), asked for after open() and before the first write(): the first sample given to write() goes out
+    // on the 1PPS edge that starts the UTC second `second` (since 1970), and the radio runs from an external 10 MHz (reference 0; 1: a GPSDO inside
+    // the radio). Samples that can no longer go out in time are thrown away, so sample n still belongs at second + n / sampleRate(). false with err:
+    // cannot; false with err empty: this radio has no way to.
+    virtual bool startOnSecond(int64_t second, int reference, std::string& err) { (void)second; (void)reference; (void)err; return false; }
 };
 // The transmit path of a radio, nullptr when it has none (DeviceInfo::canTransmit false) or the build lacks it
 std::unique_ptr<TxSink> makeTxSink(const DeviceInfo& d);

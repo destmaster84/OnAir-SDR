@@ -471,6 +471,8 @@ public:
     double sampleRate() const override { return rate_; }
     void generate(cf32* out, size_t n) override { s_->generate(out, n); }
     bool finished() const override { return s_->finished(); }
+    int64_t startSecond() const override { return s_->startSecond(); }
+    int startReference() const override { return s_->startReference(); }
 private:
     std::unique_ptr<ModeSynth> s_;
     double rate_;
@@ -520,6 +522,8 @@ public:
     CarrierGate(std::unique_ptr<TxGenerator> inner, std::atomic<bool>* flag, double rate)
         : inner_(std::move(inner)), flag_(flag), rate_(rate) {}
     double sampleRate() const override { return inner_ ? inner_->sampleRate() : rate_; }
+    int64_t startSecond() const override { return inner_ ? inner_->startSecond() : 0; }
+    int startReference() const override { return inner_ ? inner_->startReference() : 0; }
     bool finished() const override { return inner_ && inner_->finished() && !carrier_; }   // a finite transmission ends the session; a carrier tune keeps it
     void generate(cf32* out, size_t n) override {
         const bool want = flag_ && flag_->load(std::memory_order_relaxed);
@@ -1323,6 +1327,7 @@ public:
     void close() override { open_ = false; }
     double sampleRate() const override { return rate_; }
     std::string name() const override { return "test (no RF)"; }
+    bool startOnSecond(int64_t, int, std::string&) override { return true; }   // nothing goes out: the dry run accepts a timed signal
 private:
     double rate_ = 1e6;
     bool open_ = false;
@@ -1511,6 +1516,21 @@ bool TxSession::start(std::unique_ptr<TxSink> sink, const TxRequest& r, const Tx
         return false;
     }
     gen_ = std::make_unique<CarrierGate>(std::move(gen_), &carrierTune_, rate_);
+    // a single-frequency network: the radio starts on the 1PPS edge the signal was made for, or not at all
+    timed_ = false;
+    const bool wantTimed = mode->stdMode == 4 && !req_.carrierTune && req_.o("dab.source", 0) >= 0.5 && req_.o("dab.sfn", 0) >= 0.5;
+    if (wantTimed || gen_->startSecond()) {
+        const int64_t second = gen_->startSecond();
+        std::string why;
+        if (!second) why = "this sample rate or output cannot keep the signal timed: use a radio at 2.048 Msps";
+        else if (!sink_->startOnSecond(second, gen_->startReference(), why) && why.empty()) why = "this radio cannot start on a 1PPS edge; a single-frequency network needs a HackRF or a USRP";
+        if (!why.empty()) {
+            err = why; note("could not start: " + err);
+            closeSink(); sink_.reset(); gen_.reset();
+            return false;
+        }
+        timed_ = true;
+    }
     block_ = rate_ < 48000 ? std::max<size_t>(256, (size_t)(rate_ * 0.5)) : kBlock;   // at most about 0.7 s a block, whatever the rate
     maxQ_ = std::max<size_t>(8, (size_t)(rate_ * 0.25 / (double)block_));
     running_ = true;
@@ -1607,7 +1627,7 @@ void TxSession::generatorLoop() {
 }
 
 void TxSession::senderLoop() {
-    const bool rt = sink_->realtime();
+    const bool rt = sink_->realtime() && !timed_;   // timed: silence put in for a late generator would move everything after it
     // the radio is written in pieces of about 40 ms so that Stop and a retune are heard quickly, whatever the rate
     const size_t piece = std::max<size_t>(std::min<size_t>(1024, (size_t)(rate_ * 0.1) + 1), std::min<size_t>(block_, (size_t)(rate_ * 0.04)));
     {   // fill the queue before the first sample goes out, so that the start is not an underrun: about 150 ms of signal (at least 4 blocks, at most half the queue)

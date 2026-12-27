@@ -16738,3 +16738,4 @@ The sound carrier is outside the capture: choose a higher sample rate.	声音载
 Empty buffer %llu times, %llu frames dropped, %llu gaps, %llu bad CRC	缓冲区排空 %llu 次，丢弃 %llu 帧，%llu 处间断，%llu 个 CRC 错误
 PFT: %llu packets repaired, %llu lost	PFT：修复 %llu 个包，丢失 %llu 个
 The input is opened when the transmission starts.	发射开始时打开输入。
+On time: the last frame was ready %d ms ahead, %llu too late, %llu without a time	定时发射：最后一帧提前 %d ms 就绪，%llu 帧迟到，%llu 帧无时间戳

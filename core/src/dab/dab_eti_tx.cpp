@@ -46,6 +46,7 @@ public:
             held_ = ++have;
         }
         held_ = 0;
+        phase_ = pending_[0].fp;
         for (int c = 0; c < 4; c++) {
             fic(pending_[(size_t)c], bits + (size_t)c * 2304);
             cif(pending_[(size_t)c], bits + (size_t)3 * 3072 + (size_t)c * kCifBits);
@@ -53,6 +54,8 @@ public:
         }
         return true;
     }
+
+    int framePhase() const override { return phase_; }
 
 private:
     static void fic(const EtiFrame& f, uint8_t* out) {
@@ -117,7 +120,7 @@ private:
     std::function<bool(EtiFrame&)> pop_;
     std::function<void()> lost_;
     std::array<EtiFrame, 4> pending_;
-    int held_ = 0, last_ = -1;
+    int held_ = 0, last_ = -1, phase_ = -1;
     uint64_t cif_ = 0;
     std::map<int, SubState> subs_;
 };

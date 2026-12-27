@@ -97,6 +97,7 @@ struct EnsembleSource {
     virtual ~EnsembleSource() = default;
     // the 75 * 3072 bits of the data symbols of the next transmission frame (FIC, then four CIFs), one bit per byte. false: nothing to send, the frame is silent
     virtual bool nextBits(uint8_t* bits) = 0;
+    virtual int framePhase() const { return -1; }   // of the frame just handed out (ETI FP, 0..7): TII goes where it is below 4; -1: every other frame
 };
 
 struct TxConfig {

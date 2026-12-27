@@ -630,6 +630,7 @@ void dabInputState(bool running) {
     ImGui::TextDisabled(tr("Empty buffer %llu times, %llu frames dropped, %llu gaps, %llu bad CRC"), (unsigned long long)u.underruns, (unsigned long long)u.dropped,
                         (unsigned long long)u.discontinuities, (unsigned long long)u.dec.crcBad);
     if (u.dec.pftRecovered || u.dec.pftLost) ImGui::TextDisabled(tr("PFT: %llu packets repaired, %llu lost"), (unsigned long long)u.dec.pftRecovered, (unsigned long long)u.dec.pftLost);
+    if (u.timed) ImGui::TextDisabled(tr("On time: the last frame was ready %d ms ahead, %llu too late, %llu without a time"), u.marginMs, (unsigned long long)u.late, (unsigned long long)u.untimed);
 }
 
 void dabServices(TxUi& s) {

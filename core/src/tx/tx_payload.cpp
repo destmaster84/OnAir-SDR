@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Kristijonas Adomaitis and OnAir contributors
 
 // Transmit payload: turn the operator's own strings (callsign, text, a file) into a ModeSynth. Empty fields keep the mode's demo signal.
+#include "dect2/dab/dab_eti_timed.h"
 #include "dect2/dab/dab_eti_tx.h"
 #include "dect2/atv/atv_nbtv_sound.h"
 #include "dect2/tx/tx_params.h"
@@ -848,11 +849,23 @@ std::unique_ptr<ModeSynth> makeTxPayloadSynth(const TxModeSpec& m, const TxReque
         if (r.o("dab.source", 0) >= 0.5) {   // the ensemble comes from a multiplexer (dab_eti.h)
             const auto it = r.texts.find("dab.input");
             const std::string spec = it == r.texts.end() || it->second.empty() ? std::string("udp://@:12000") : it->second;
-            auto in = dabin::Input::open(spec, std::clamp((int)r.o("dab.prefill", 500), 96, 3000), err);
+            const bool sfn = r.o("dab.sfn", 0) >= 0.5;
+            if (sfn && spec.find("://") == std::string::npos) { err = "a single-frequency network needs a live input (udp:// or tcp://): the times in a file are past"; return nullptr; }
+            auto in = dabin::Input::open(spec, std::clamp((int)r.o("dab.prefill", 500), 96, 3000), err, sfn);
             if (!in) return nullptr;
-            tc.external = dabin::makeEtiSource(in);
             const_cast<TxRequest&>(r).fileNote = "ETI / EDI input";
-            return makeDabSynth(tc, s, rate);
+            if (!sfn) {
+                tc.external = dabin::makeEtiSource(in);
+                return makeDabSynth(tc, s, rate);
+            }
+            if (std::fabs(rate - dabgen::kRate) > 1) { err = "a single-frequency network needs a radio that runs at exactly 2.048 Msps"; return nullptr; }
+            dabin::TimedConfig timing;
+            const int64_t nowS = (int64_t)std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+            timing.startSec = nowS + 3;
+            timing.offsetNs = (int64_t)std::llround(std::clamp(r.o("dab.sfnOffset", 1000), -10000.0, 30000.0) * 1000.0) * 1000;   // ms, to the microsecond
+            timing.reference = r.o("dab.sfnRef", 0) >= 0.5 ? 1 : 0;
+            return dabin::makeTimedEtiSynth(tc, timing, [in](dabin::EtiFrame& f) { return in->pop(f); }, [in] { in->noteDiscontinuity(); },
+                                            [in](int margin, uint64_t late, uint64_t untimed) { in->noteTiming(margin, late, untimed); });
         }
         // the audio input: the microphone or a file as it comes, the test tone, or silence
         if (r.pullAudio && (r.audioSrc == 0 || r.audioSrc == 1)) { auto pull = r.pullAudio; tc.pull48k = [pull](float* st, int n) { pull(st, n); }; }

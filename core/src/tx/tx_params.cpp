@@ -249,13 +249,19 @@ template <int I> void dabService(std::vector<D>& v) {
 void dabRows(std::vector<D>& v) {
     add(v, {
         META(S(TV(pick("dab.source", "Ensemble source", "Made here: the services, labels and sound of the rows below. ETI / EDI input: an external multiplexer (ODR-DabMux or a commercial one) "
-                  "makes the ensemble and OnAir only codes and modulates it. The transmission is not timed by the stream's timestamps, so this is not for a single-frequency network.",
+                  "makes the ensemble and OnAir only codes and modulates it. For a single-frequency network switch on the option below.",
                   0, {"Made here", "ETI / EDI input"}), 1)),
              "needs a stream or a file at the input; tests/dab/test_dab_eti.cpp"),
         W(META(text("dab.input", "ETI / EDI input", "udp://@:12000 (or a multicast group, udp://239.1.2.3:12000), tcp://host:9000 to connect to a server, or an ETI / EDI file, which plays in a loop. Empty: udp://@:12000.", TxPField::KeyedText),
                "where the frames come from; checked by tests/dab/test_dab_eti.cpp"), "dab.source=1"),
         W(META(intr("dab.prefill", "Input buffer", "How much is collected from the network before sending starts, against jitter. When it runs empty the transmitter is silent until it has filled again.", "ms", 500, 96, 3000),
                "network jitter buffer; checked by tests/dab/test_dab_eti.cpp"), "dab.source=1"),
+        W(META(flag("dab.sfn", "Single-frequency network", "Send every frame at the time the stream states for it, plus the offset below, so that several transmitters fed by one multiplexer are on the air together. Needs a live input with timestamps, 10 MHz and 1PPS at the radio (HackRF One, HackRF Pro or USRP), and the computer's clock set by NTP, PTP or a GNSS receiver.", false),
+               "timing against UTC; checked by tests/dab/test_dab_sfn_tx.cpp"), "dab.source=1"),
+        W(META(num("dab.sfnOffset", "Transmission offset", "Added to the stream's time: it has to cover the way through the network, and it places this transmitter against the others of the network. The same meaning as ODR-DabMod's offset.", "ms", 1000, -10000, 30000, "%.3f"),
+               "timing against UTC; checked by tests/dab/test_dab_sfn_tx.cpp"), "dab.source=1&dab.sfn=1"),
+        W(META(pick("dab.sfnRef", "Time and frequency reference", "External: 10 MHz at the radio's clock input and 1PPS at its trigger or PPS input. GPSDO: the one built into a USRP.", 0, {"External 10 MHz and 1PPS", "GPSDO inside the radio (USRP)"}),
+               "needs the reference hardware"), "dab.source=1&dab.sfn=1"),
         W(custom("dab.status", "Input state", "What arrives at the ETI / EDI input."), "dab.source=1"),
     });
     const size_t local = v.size();   // from here on: rows of the ensemble made here (except TII, which the modulator adds itself)

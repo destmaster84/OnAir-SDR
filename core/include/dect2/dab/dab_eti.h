@@ -31,6 +31,22 @@ struct EtiFrame {
     bool hasUtc = false;                 // EDI ATST
     uint32_t utcSeconds = 0;             // seconds since 2000-01-01 00:00:00 UTC, with the leap second offset below
     int utco = 0;
+    uint16_t mnsc = 0xFFFF;              // ETI only: the two bytes that carry, over four frames, the date and time (first byte in the low half)
+    int64_t timeNs = -1;                 // UTC time of the frame in ns since 1970 as the stream states it, without any offset; -1: not stated
+};
+
+// Works out EtiFrame::timeNs from what the frames carry. EDI states the second in every frame (ATST). ETI(NI) has only the fraction (TIST); the
+// date and second come from the MNSC over four frames and are counted on from there when the fraction wraps (as ODR-DabMod does, so that both
+// kinds of modulator agree in one network).
+class FrameClock {
+public:
+    void stamp(EtiFrame& f);
+    void reset() { *this = FrameClock(); }
+private:
+    int64_t sec_ = -1;
+    uint32_t lastTist_ = 0xFFFFFF;
+    int hold_ = 0, have_ = 0;
+    uint16_t word_[4] = {};
 };
 
 // One ETI(NI) frame from its ERR byte. Both CRCs are checked. false: why says what is wrong.
@@ -71,16 +87,20 @@ struct InputStats {
     uint32_t tist = 0xFFFFFF;                // of the last frame taken
     int services = 0, kbps = 0;              // sub-channels of the last frame and their total bit rate
     std::string address, note;
+    bool timed = false;                      // sending at the stream's time (single-frequency network)
+    int marginMs = 0;                        // timed: how long before its transmission time the last frame sent was taken from the buffer
+    uint64_t late = 0, untimed = 0;          // timed: frames that came too late to be sent, and frames without a time
 };
 
 // A live or file source of frames. Spec: udp://@:12000, udp://239.1.2.3:12000, tcp://host:9000, or the path of an ETI / EDI file (played in a loop).
 class Input {
 public:
     // prefillMs: how much is collected before the first frame is handed out, to ride over network jitter (live inputs)
-    static std::shared_ptr<Input> open(const std::string& spec, int prefillMs, std::string& err);
+    static std::shared_ptr<Input> open(const std::string& spec, int prefillMs, std::string& err, bool timed = false);   // timed: no pre-fill, a long buffer
     ~Input();
     bool pop(EtiFrame& f);                   // never blocks. false: nothing to send now
     void noteDiscontinuity();
+    void noteTiming(int marginMs, uint64_t late, uint64_t untimed);   // from the timed source: the values for stats()
     InputStats stats() const;
     struct Impl;
 private:

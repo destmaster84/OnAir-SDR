@@ -2,12 +2,16 @@
 // Copyright (C) 2026 Kristijonas Adomaitis and OnAir contributors
 
 // Native driver for the USRP: the radio's own library is loaded at run time when it is installed. See native_common.h.
+#include "dect2/tx/tx_pps.h"
 #include "dect2/net/netgate.h"
 #include "dect2/source/usrp_args.h"
 #include "dect2/tx/tx_control.h"
 #include "dect2/common/diag.h"
 #include "native_common.h"
 #include "dect2/source/hw_time.h"
+#include <chrono>
+#include <cmath>
+#include <thread>
 #include <algorithm>
 #include <map>
 #include <set>
@@ -66,6 +70,7 @@ struct UhdApi {
     err_t (DECT2_CALL* rx_metadata_has_time_spec)(metadata_t*, bool*) = nullptr;       // optional: hardware timestamps (Lightning position)
     err_t (DECT2_CALL* rx_metadata_time_spec)(metadata_t*, int64_t*, double*) = nullptr;
     err_t (DECT2_CALL* set_time_next_pps)(usrp_t*, int64_t, double, size_t) = nullptr;
+    err_t (DECT2_CALL* get_time_last_pps)(usrp_t*, size_t, int64_t*, double*) = nullptr;   // optional: timed transmission
     err_t (DECT2_CALL* meta_range_make)(range_t_**) = nullptr;
     err_t (DECT2_CALL* meta_range_free)(range_t_**) = nullptr;
     err_t (DECT2_CALL* meta_range_start)(range_t_*, double*) = nullptr;
@@ -130,6 +135,7 @@ struct UhdApi {
             lib.opt(get_rx_num_channels, "uhd_usrp_get_rx_num_channels"); lib.opt(get_rx_antennas, "uhd_usrp_get_rx_antennas"); lib.opt(set_rx_antenna, "uhd_usrp_set_rx_antenna"); lib.opt(get_rx_gain_names, "uhd_usrp_get_rx_gain_names");
             lib.opt(set_clock_source, "uhd_usrp_set_clock_source"); lib.opt(set_time_source, "uhd_usrp_set_time_source");
             lib.opt(rx_metadata_has_time_spec, "uhd_rx_metadata_has_time_spec"); lib.opt(rx_metadata_time_spec, "uhd_rx_metadata_time_spec"); lib.opt(set_time_next_pps, "uhd_usrp_set_time_next_pps");
+            lib.opt(get_time_last_pps, "uhd_usrp_get_time_last_pps");
             lib.opt(get_clock_sources, "uhd_usrp_get_clock_sources"); lib.opt(get_time_sources, "uhd_usrp_get_time_sources");
             lib.opt(get_mboard_sensor, "uhd_usrp_get_mboard_sensor"); lib.opt(set_master_clock_rate, "uhd_usrp_set_master_clock_rate"); lib.opt(sensor_make, "uhd_sensor_value_make");
             lib.opt(sensor_free, "uhd_sensor_value_free"); lib.opt(sensor_to_bool, "uhd_sensor_value_to_bool");
@@ -659,7 +665,27 @@ public:
         size_t m = 0;
         uhd().tx_streamer_max_num_samps(st_, &m);
         maxN_ = m > 0 ? m : 8192;
-        open_ = true; sob_ = true;
+        open_ = true; sob_ = true; timed_ = false;
+        return true;
+    }
+    // The radio's time is set from the 1PPS to UTC; every packet then carries the time its first sample leaves (tx_pps.h)
+    bool startOnSecond(int64_t second, int reference, std::string& err) override {
+        if (!open_) { err = "USRP: the transmitter is not open"; return false; }
+        if (std::fabs(rate_ - 2.048e6) > 1) { err = "USRP: a timed DAB signal needs a sample rate of exactly 2.048 Msps, and this radio runs at " + mhz(rate_) + " Msps"; return false; }
+        if (!uhd().set_clock_source || !uhd().set_time_source || !uhd().set_time_next_pps || !uhd().get_time_last_pps) { err = "USRP: the installed UHD cannot set the radio's time from a 1PPS"; return false; }
+        const char* src = reference == 1 ? "gpsdo" : "external";
+        if (uhd().set_clock_source(dev_, src, 0) != 0 || uhd().set_time_source(dev_, src, 0) != 0) { err = std::string("USRP: the radio refused the reference \"") + src + "\": " + uhd().text(dev_); return false; }
+        auto ms = [] { return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); };
+        std::this_thread::sleep_for(std::chrono::seconds(1));   // the reference settles
+        while (ms() % 1000 < 200 || ms() % 1000 > 600) std::this_thread::sleep_for(std::chrono::milliseconds(10));   // well clear of an edge
+        const int64_t next = ms() / 1000 + 1;
+        if (uhd().set_time_next_pps(dev_, next, 0.0, 0) != 0) { err = "USRP: the time could not be set: " + uhd().text(dev_); return false; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(next * 1000 - ms() + 300));
+        int64_t full = 0;
+        double frac = 0;
+        if (uhd().get_time_last_pps(dev_, 0, &full, &frac) != 0 || full != next) { DIAG_ERROR(548367, "A single-frequency network was asked for but the USRP saw no 1PPS, so the transmitter does not start."); err = std::string("USRP: no 1PPS from the reference \"") + src + "\""; return false; }
+        gate_ = PpsStart{second, rate_, 0};
+        timed_ = true; started_ = false;
         return true;
     }
     // frequency, gain and filter while sending
@@ -672,6 +698,14 @@ public:
     }
     bool write(const cf32* x, size_t n, std::string& err) override {
         if (!open_) { err = "USRP: the transmitter is not open"; return false; }
+        if (timed_ && !started_) {   // samples whose time cannot be met any more are thrown away
+            const int64_t now = (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+            const uint64_t at = gate_.sampleAt(gate_.edge(now));
+            const size_t k = (size_t)std::min<uint64_t>(n, at > gate_.next ? at - gate_.next : 0);
+            x += k; n -= k; gate_.next += k;
+            if (n == 0) return true;
+            started_ = true;
+        }
         size_t done = 0;
         while (done < n) {
             const size_t k = std::min(n - done, maxN_);
@@ -681,13 +715,16 @@ public:
             size_t sent = 0;
             // the first packet starts the burst; the end of burst goes out with close()
             UhdApi::tx_metadata_t* md = nullptr;
-            if (uhd().tx_metadata_make(&md, false, 0, 0.0, sob_, false) != 0 || !md) { err = "USRP: cannot make the transmit packet header"; return false; }
+            const double t = timed_ ? (double)gate_.next / gate_.rate : 0;   // timed: seconds after gate_.t0 of this packet's first sample
+            const int64_t full = timed_ ? gate_.t0 + (int64_t)t : 0;
+            if (uhd().tx_metadata_make(&md, timed_, full, timed_ ? t - std::floor(t) : 0.0, sob_, false) != 0 || !md) { err = "USRP: cannot make the transmit packet header"; return false; }
             sob_ = false;
             const int e = uhd().tx_streamer_send(st_, b, k, &md, 1.0, &sent);
             uhd().tx_metadata_free(&md);
             if (e != 0) { DIAG_ERROR(925946, "The USRP transmit stream failed (UHD: %s), so sending stops.", uhd().text(dev_).c_str()); err = "USRP: the transmit stream failed: " + uhd().text(dev_); return false; }
             if (sent == 0) { if (++stalls_ > 5) { err = "USRP: the radio takes no transmit samples"; return false; } } else stalls_ = 0;
             done += sent;
+            if (timed_) gate_.next += sent;
         }
         return true;
     }
@@ -717,6 +754,8 @@ private:
     }
     double gmin_ = 0, gmax_ = 89.75;
     size_t ch_ = 0;
+    bool timed_ = false, started_ = false;
+    PpsStart gate_;
     void shut() {
         if (st_) uhd().tx_streamer_free(&st_);
         st_ = nullptr;

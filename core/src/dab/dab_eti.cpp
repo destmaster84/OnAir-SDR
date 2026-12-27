@@ -107,6 +107,7 @@ bool parseEtiNi(const uint8_t* d, size_t n, EtiFrame& out, std::string* why) {
     EtiFrame f;
     f.fct = d[4]; f.fctMod = 250;
     f.fp = d[6] >> 5; f.mid = (d[6] >> 3) & 3;
+    if (8 + 4 * (size_t)nst + 2 <= n) f.mnsc = (uint16_t)(d[8 + 4 * nst] | d[9 + 4 * nst] << 8);
     size_t pos = 8 + 4 * (size_t)nst + 4;
     const size_t mstStart = pos;
     if (ficf) {
@@ -143,7 +144,8 @@ struct Decoder::Impl {
     // how far behind the newest packet one is still waited for: a sender spreads a packet's fragments over later frames (ODR-DabMux: about 15)
     static constexpr int kWait = 48;
 
-    void deliver(const EtiFrame& f) { st.frames++; if (sink) sink(f); }
+    FrameClock clock;
+    void deliver(EtiFrame f) { st.frames++; clock.stamp(f); if (sink) sink(f); }
 
     // ---- EDI: one AF packet of exactly n bytes
     void af(const uint8_t* d, size_t n) {
@@ -318,6 +320,47 @@ struct Decoder::Impl {
     }
 };
 
+namespace {
+// days since 1970-01-01 of a date of the Gregorian calendar
+int64_t daysFromCivil(int y, int m, int d) {
+    y -= m <= 2;
+    const int era = y / 400, yoe = y - era * 400;
+    const int doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    return (int64_t)era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+}
+int bcd(int v) { return (v >> 4) * 10 + (v & 15); }
+}  // namespace
+
+void FrameClock::stamp(EtiFrame& f) {
+    f.timeNs = -1;
+    if (f.tist == 0xFFFFFF) return;
+    const int64_t frac = (int64_t)f.tist * 1000000000 / 16384000;
+    if (f.hasUtc) {                                        // EDI: seconds since 2000 that include the leap second offset
+        if (f.utcSeconds) f.timeNs = (946684800 + (int64_t)f.utcSeconds - f.utco) * 1000000000 + frac;
+        return;
+    }
+    if (lastTist_ != 0xFFFFFF && f.tist < lastTist_) {     // into the next second: the MNSC of the next two rounds is not yet about it
+        if (sec_ >= 0) sec_++;
+        hold_ = 2;
+    }
+    lastTist_ = f.tist;
+    const int q = f.fp & 3;
+    if (q == 0) have_ = 0;
+    if (q == have_) { word_[q] = f.mnsc; have_++; }
+    if (q == 3 && have_ == 4) {
+        // words: type and identifier (both 0: the time), seconds and minutes (top bit: synchronised to the frames), hour and day, month and year
+        const bool isTime = (word_[0] & 0xFF) == 0, synced = word_[1] & 0x8000;
+        if (isTime && synced) {
+            if (hold_ > 0) hold_--;
+            else {
+                const int s = word_[1] & 0x7F, mi = (word_[1] >> 8) & 0x7F, h = word_[2] & 0xFF, d = word_[2] >> 8, mo = word_[3] & 0xFF, y = word_[3] >> 8;
+                sec_ = daysFromCivil(2000 + bcd(y), bcd(mo), bcd(d)) * 86400 + bcd(h) * 3600 + bcd(mi) * 60 + bcd(s);
+            }
+        }
+    }
+    if (sec_ >= 0) f.timeNs = sec_ * 1000000000 + frac;
+}
+
 Decoder::Decoder(Sink sink) : p_(std::make_unique<Impl>()) { p_->sink = std::move(sink); }
 Decoder::~Decoder() = default;
 void Decoder::feedStream(const uint8_t* d, size_t n) {
@@ -340,6 +383,7 @@ struct Input::Impl {
     std::unique_ptr<Decoder> dec;
     int prefill = 1;
     bool filling = true;
+    bool timed = false;
     FILE* file = nullptr;
     sock_t sock = kBadSock;
     std::atomic<bool> stop{false};
@@ -353,7 +397,7 @@ struct Input::Impl {
         if (sock != kBadSock) sockClose(sock);
         if (file) fclose(file);
     }
-    size_t cap() const { return (size_t)prefill * 2 + 40; }
+    size_t cap() const { return timed ? 1500 : (size_t)prefill * 2 + 40; }   // timed: 36 s, the stream runs ahead of its transmission time
     void push(const EtiFrame& f) {   // called under mu
         if (!file && q.size() >= cap()) { q.pop_front(); st.dropped++; }
         q.push_back(f);
@@ -419,10 +463,11 @@ bool splitHostPort(const std::string& r, std::string& host, int& port) {
 Input::Input() : p_(std::make_unique<Impl>()) {}
 Input::~Input() = default;
 
-std::shared_ptr<Input> Input::open(const std::string& spec, int prefillMs, std::string& err) {
+std::shared_ptr<Input> Input::open(const std::string& spec, int prefillMs, std::string& err, bool timed) {
     std::shared_ptr<Input> in(new Input);
     Impl* p = in->p_.get();
     p->prefill = std::max(4, prefillMs / 24);
+    p->timed = timed;
     p->dec = std::make_unique<Decoder>([p](const EtiFrame& f) { p->push(f); });
     p->st.open = true;
     p->st.address = spec;
@@ -476,12 +521,12 @@ std::shared_ptr<Input> Input::open(const std::string& spec, int prefillMs, std::
 bool Input::pop(EtiFrame& f) {
     std::lock_guard<std::mutex> lk(p_->mu);
     if (p_->file) p_->readFile();
-    else if (p_->filling) {
+    else if (p_->filling && !p_->timed) {
         if ((int)p_->q.size() < p_->prefill) return false;
         p_->filling = false;
     }
     if (p_->q.empty()) {
-        if (!p_->filling) { p_->filling = true; p_->st.underruns++; }
+        if (!p_->filling && !p_->timed) { p_->filling = true; p_->st.underruns++; }
         return false;
     }
     f = std::move(p_->q.front());
@@ -492,6 +537,12 @@ bool Input::pop(EtiFrame& f) {
     for (const auto& s : f.streams) bytes += s.data.size();
     p_->st.kbps = (int)(bytes / 3);
     return true;
+}
+
+void Input::noteTiming(int marginMs, uint64_t late, uint64_t untimed) {
+    std::lock_guard<std::mutex> lk(p_->mu);
+    p_->st.timed = true;
+    p_->st.marginMs = marginMs; p_->st.late = late; p_->st.untimed = untimed;
 }
 
 void Input::noteDiscontinuity() {

@@ -12,6 +12,7 @@
 #ifdef __EMSCRIPTEN__
 #include <emscripten/threading.h>
 #endif
+#include "dect2/tx/tx_pps.h"
 #include "dect2/tx/tx_control.h"
 #include "dect2/common/diag.h"
 #include "dect2/common/thread_name.h"
@@ -61,6 +62,10 @@ enum Request : uint8_t {
     kSetVgaGain = 20,
     kAntennaEnable = 23,
     kSetTxvgaGain = 21,   // transmit: the TX VGA, 0..47 dB in 1 dB steps (index = gain, one byte comes back)
+    kSetHwSyncMode = 29,  // value 1: samples start on the rising edge at the trigger input
+    kGetM0State = 41,     // 40 bytes; bytes 16..19: shortfalls since the transceiver mode was set
+    kGetClkinStatus = 44, // one byte: 1 when a clock is at CLKIN
+    kP2Ctrl = 51,         // HackRF Pro: signal of the SMA connector P2 (0 clock out, 2 trigger in)
 };
 constexpr uint8_t kTxEndpoint = 0x02;   // transmit: samples go out on bulk endpoint 0x02 as signed 8-bit I/Q pairs
 constexpr uint8_t kOut = LIBUSB_REQUEST_TYPE_VENDOR | LIBUSB_RECIPIENT_DEVICE | LIBUSB_ENDPOINT_OUT;
@@ -481,7 +486,28 @@ public:
         return true;
     }
 
+    // Start on the 1PPS edge at the trigger input (HackRF One: pin 16 of the header P28; HackRF Pro: SMA P2), from the 10 MHz at CLKIN
+    bool startOnSecond(int64_t second, int reference, std::string& err) override {
+        if (!dev_.h) { err = "the HackRF is not open"; return false; }
+        if (reference != 0) { err = "a HackRF has no GPSDO of its own: give it 10 MHz at CLKIN and 1PPS at the trigger input"; return false; }
+        if (std::fabs(rate_ - 2.048e6) > 1) { err = "a timed DAB signal needs a sample rate of exactly 2.048 Msps"; return false; }
+        uint8_t id = 0, clk = 0;
+        if (dev_.in(kBoardIdRead, 0, 0, &id, 1) != 1 || (id != 2 && id != 4 && id != 5)) { err = "only a HackRF One or a HackRF Pro has the trigger input this needs"; return false; }
+        pro_ = id == 5;
+        dev_.out(kSetTransceiverMode, 0, 0);   // nothing goes out before the edge
+        transmitting_ = false;
+        if (dev_.in(kGetClkinStatus, 0, 0, &clk, 1) != 1) { err = "the HackRF does not report its clock input; update its firmware"; return false; }
+        if (!clk) { DIAG_ERROR(548273, "A single-frequency network was asked for but the HackRF sees no 10 MHz at CLKIN, so the transmitter does not start."); err = "no 10 MHz at the HackRF's clock input (CLKIN): a single-frequency network needs it"; return false; }
+        if (pro_ && dev_.out(kP2Ctrl, 2, 0) < 0) { err = "the HackRF Pro did not take P2 as its trigger input; update its firmware"; return false; }
+        if (dev_.out(kSetHwSyncMode, 1, 0) < 0) { err = "the HackRF refused the hardware trigger; update its firmware"; return false; }
+        gate_ = PpsStart{second, rate_, 0};
+        timed_ = true; armed_ = false; transmitting_ = true;
+        return true;
+    }
+
     bool write(const cf32* x, size_t n, std::string& err) override {
+        if (timed_ && !arm(x, n, err)) return false;
+        if (timed_ && n == 0) return true;   // too early for the edge to come: thrown away
         if (!transmitting_) { DIAG_ERROR(933359, "The HackRF was asked to send samples while it is not transmitting, so nothing is sent."); err = "the HackRF is not transmitting"; return false; }
         std::vector<int8_t> buf;
         size_t i = 0;
@@ -495,12 +521,13 @@ public:
                 const int r = libusb_bulk_transfer(dev_.h, kTxEndpoint, reinterpret_cast<unsigned char*>(buf.data()) + sent, (int)(buf.size() - sent), &got, 1000);
                 if (r == LIBUSB_ERROR_NO_DEVICE) { DIAG_ERROR(656212, "The HackRF was unplugged during transmit, so sending stops."); err = "the HackRF was unplugged"; return false; }
                 if (r != 0 && r != LIBUSB_ERROR_TIMEOUT) { DIAG_ERROR(225184, "Sending samples to the HackRF failed (%s), so sending stops.", native::usbErrorText(r).c_str()); err = std::string("sending samples to the HackRF failed: ") + native::usbErrorText(r); return false; }
-                if (r == LIBUSB_ERROR_TIMEOUT && got == 0 && ++stalls_ > 5) { DIAG_ERROR(602774, "The HackRF took no transmit samples for several tries in a row, so sending stops."); err = "the HackRF stopped taking samples"; return false; }
+                if (r == LIBUSB_ERROR_TIMEOUT && got == 0 && ++stalls_ > 5) { DIAG_ERROR(602774, "The HackRF took no transmit samples for several tries in a row, so sending stops."); err = timed_ ? "the HackRF stopped taking samples: is there a 1PPS at its trigger input?" : "the HackRF stopped taking samples"; return false; }
                 if (got > 0) stalls_ = 0;
                 sent += (size_t)got;
             }
             i += m;
         }
+        if (timed_) { gate_.next += n; checkShortfall(); }
         return true;
     }
 
@@ -511,6 +538,38 @@ public:
     std::string name() const override { return "HackRF"; }
 
 private:
+    static int64_t utcNs() { return (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+    // Until the radio is armed: drop the samples that belong before the next edge that can be caught, then, once the edge before it has passed,
+    // switch to transmit. The radio holds the first sample until the edge.
+    bool arm(const cf32*& x, size_t& n, std::string& err) {
+        while (!armed_) {
+            const int64_t edge = gate_.edge(utcNs());
+            const uint64_t at = gate_.sampleAt(edge);
+            if (gate_.next < at) {
+                const size_t k = (size_t)std::min<uint64_t>(n, at - gate_.next);
+                x += k; n -= k; gate_.next += k;
+                if (n == 0) return true;
+            }
+            while ((double)(edge * 1000000000 - utcNs()) * 1e-9 > kPpsArmEarliest) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if ((double)(edge * 1000000000 - utcNs()) * 1e-9 < kPpsArmLatest) continue;   // too late for this one
+            if (dev_.out(kSetTransceiverMode, 2, 0) < 0) { err = "the HackRF would not switch to transmit"; return false; }
+            armed_ = true; edge_ = edge; checked_ = utcNs(); stalls_ = 0;
+        }
+        return true;
+    }
+    // A shortfall (the computer too slow) puts silence in and moves every later sample: stop, and start again on a later edge
+    void checkShortfall() {
+        const int64_t now = utcNs();
+        if (!armed_ || now < edge_ * 1000000000 + 500000000 || now - checked_ < 500000000) return;
+        checked_ = now;
+        uint8_t st[40];
+        if (dev_.in(kGetM0State, 0, 0, st, sizeof st) != (int)sizeof st) return;
+        if (!(st[16] | st[17] | st[18] | st[19])) return;
+        DIAG_ERROR(548321, "The HackRF ran out of samples while sending on time; it stops and starts again on a later 1PPS edge.");
+        dev_.out(kSetTransceiverMode, 0, 0);
+        armed_ = false;
+    }
+
     bool openDevice(std::string& err) {
         if (usbFdPlatform()) return openHackrfFromFd(ctx_, serial_, dev_, err);
         libusb_device** list = nullptr;
@@ -587,8 +646,10 @@ private:
         if (dev_.h) {
             dev_.out(kSetTransceiverMode, 0, 0);   // transmitter off, whatever else happens
             dev_.out(kAmpEnable, 0, 0);            // and the amplifier back off
+            if (timed_) { dev_.out(kSetHwSyncMode, 0, 0); if (pro_) dev_.out(kP2Ctrl, 0, 0); }
         }
         transmitting_ = false;
+        timed_ = false; armed_ = false;
         dev_.close();
         if (ctx_) { releaseContext(); ctx_ = nullptr; }
     }
@@ -599,6 +660,9 @@ private:
     double rate_ = 0;
     bool transmitting_ = false;
     int stalls_ = 0;
+    bool timed_ = false, armed_ = false, pro_ = false;
+    PpsStart gate_;
+    int64_t edge_ = 0, checked_ = 0;
 };
 
 } // namespace

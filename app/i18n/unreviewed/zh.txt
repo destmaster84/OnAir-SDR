@@ -4328,3 +4328,4 @@ The sound carrier is outside the capture: choose a higher sample rate.
 Empty buffer %llu times, %llu frames dropped, %llu gaps, %llu bad CRC
 PFT: %llu packets repaired, %llu lost
 The input is opened when the transmission starts.
+On time: the last frame was ready %d ms ahead, %llu too late, %llu without a time

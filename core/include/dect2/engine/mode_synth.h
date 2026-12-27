@@ -22,6 +22,10 @@ public:
     virtual bool configure(const SynthConfig&) { return false; }
     // A one-pass signal (an SSTV picture sent once) says when its last sample has been made; the default is endless.
     virtual bool finished() const { return false; }
+    // A signal timed against UTC (a single-frequency network): sample 0 belongs at the start of this second since 1970, and the radio has to start
+    // there (TxSink::startOnSecond); startReference says which reference it takes the time from. 0: not timed.
+    virtual int64_t startSecond() const { return 0; }
+    virtual int startReference() const { return 0; }
 };
 
 // The generator of the mode with this engine standard code (8 and up), or nullptr when the mode has no test signal.

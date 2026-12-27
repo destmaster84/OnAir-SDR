@@ -146,6 +146,9 @@ public:
     // A generator of a finite transmission (a file, a message) says when everything has been generated; the session then ends by itself, like a one-pass
     // transmission. The default is endless.
     virtual bool finished() const { return false; }
+    // Timed against UTC (ModeSynth::startSecond): sample 0 belongs at the start of this second. 0: not timed.
+    virtual int64_t startSecond() const { return 0; }
+    virtual int startReference() const { return 0; }
 };
 
 // What to send. Strings are the operator's own content (callsign, text, a file). They are never packed into SynthConfig::modeOpt.
@@ -322,6 +325,7 @@ private:
     std::atomic<float> peak_{0}, rms_{0}, audioPeak_{0};
     std::atomic<bool> senderDone_{false}, sinkClosed_{false};
     bool dry_ = false;
+    bool timed_ = false;                  // the sink was started on a 1PPS edge (single-frequency network)
     std::atomic<bool> rfOn_{false};   // this session told the map guard (net/map_guard.h) that it is on air
     std::mutex ctl_;                       // start / stop / retune are serialised
     std::mutex rtMu_;                      // the pending retune
