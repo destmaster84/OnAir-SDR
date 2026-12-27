@@ -248,6 +248,18 @@ template <int I> void dabService(std::vector<D>& v) {
 }
 void dabRows(std::vector<D>& v) {
     add(v, {
+        META(S(TV(pick("dab.source", "Ensemble source", "Made here: the services, labels and sound of the rows below. ETI / EDI input: an external multiplexer (ODR-DabMux or a commercial one) "
+                  "makes the ensemble and OnAir only codes and modulates it. The transmission is not timed by the stream's timestamps, so this is not for a single-frequency network.",
+                  0, {"Made here", "ETI / EDI input"}), 1)),
+             "needs a stream or a file at the input; tests/dab/test_dab_eti.cpp"),
+        W(META(text("dab.input", "ETI / EDI input", "udp://@:12000 (or a multicast group, udp://239.1.2.3:12000), tcp://host:9000 to connect to a server, or an ETI / EDI file, which plays in a loop. Empty: udp://@:12000.", TxPField::KeyedText),
+               "where the frames come from; checked by tests/dab/test_dab_eti.cpp"), "dab.source=1"),
+        W(META(intr("dab.prefill", "Input buffer", "How much is collected from the network before sending starts, against jitter. When it runs empty the transmitter is silent until it has filled again.", "ms", 500, 96, 3000),
+               "network jitter buffer; checked by tests/dab/test_dab_eti.cpp"), "dab.source=1"),
+        W(custom("dab.status", "Input state", "What arrives at the ETI / EDI input."), "dab.source=1"),
+    });
+    const size_t local = v.size();   // from here on: rows of the ensemble made here (except TII, which the modulator adds itself)
+    add(v, {
         TT(text("dab.ensemble", "Ensemble name", "The ensemble label (up to 16 characters) in the FIC.", TxPField::Network), "ONAIR ENS"),
         S(TV(intr("dab.n", "Services", "How many services the ensemble carries (1 to 4); each has its own sound, coding and bit rate below.", "", 1, 1, 4), 2)),
         custom("dab.services", "Service names", "The name of every service (up to 16 characters each).", TxPField::Name),
@@ -264,6 +276,10 @@ void dabRows(std::vector<D>& v) {
         W(A(TV(intr("dab.tiiMain", "TII main ID", "The pattern number (0 to 69).", "", 1, 0, 69), 5), TxPGroup::Framing), "dab.tii=1"),
         W(A(TV(intr("dab.tiiSub", "TII sub ID", "The transmitter within the pattern (1 to 23).", "", 1, 1, 23), 9), TxPGroup::Framing), "dab.tii=1"),
     });
+    for (size_t i = local; i < v.size(); i++) {
+        if (std::string(v[i].key).rfind("dab.tii", 0) == 0) continue;
+        v[i].when = v[i].when ? keepKey(std::string(v[i].when) + "&dab.source=0") : "dab.source=0";
+    }
 }
 
 // the audio chain every analog voice shares (tx_voice.cpp AnalogVoice)
@@ -1268,6 +1284,8 @@ std::vector<D> build(const TxModeSpec& m, const TxParamCtx& c) {
 }
 
 bool cond(const std::string& w, const std::vector<D>& rows, const std::map<std::string, double>& num) {
+    const size_t amp = w.find('&');   // "a=1&b=0": both
+    if (amp != std::string::npos) return cond(w.substr(0, amp), rows, num) && cond(w.substr(amp + 1), rows, num);
     size_t opPos = w.find_first_of("=<>!");
     if (opPos == std::string::npos) return true;
     const std::string key = w.substr(0, opPos);

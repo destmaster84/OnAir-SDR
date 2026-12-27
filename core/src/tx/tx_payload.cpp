@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Kristijonas Adomaitis and OnAir contributors
 
 // Transmit payload: turn the operator's own strings (callsign, text, a file) into a ModeSynth. Empty fields keep the mode's demo signal.
+#include "dect2/dab/dab_eti_tx.h"
 #include "dect2/atv/atv_nbtv_sound.h"
 #include "dect2/tx/tx_params.h"
 #include "dect2/tx/tx_station.h"
@@ -844,6 +845,15 @@ std::unique_ptr<ModeSynth> makeTxPayloadSynth(const TxModeSpec& m, const TxReque
         tc.eid = (uint16_t)std::clamp((int)r.o("dab.eid", 0xCE15), 1, 0xFFFF);
         tc.utf8Labels = r.o("dab.utf8", 0) >= 0.5;
         if (r.o("dab.tii", 0) >= 0.5) tc.tii = {{std::clamp((int)r.o("dab.tiiMain", 1), 0, 69), std::clamp((int)r.o("dab.tiiSub", 1), 1, 23), 0.0}};
+        if (r.o("dab.source", 0) >= 0.5) {   // the ensemble comes from a multiplexer (dab_eti.h)
+            const auto it = r.texts.find("dab.input");
+            const std::string spec = it == r.texts.end() || it->second.empty() ? std::string("udp://@:12000") : it->second;
+            auto in = dabin::Input::open(spec, std::clamp((int)r.o("dab.prefill", 500), 96, 3000), err);
+            if (!in) return nullptr;
+            tc.external = dabin::makeEtiSource(in);
+            const_cast<TxRequest&>(r).fileNote = "ETI / EDI input";
+            return makeDabSynth(tc, s, rate);
+        }
         // the audio input: the microphone or a file as it comes, the test tone, or silence
         if (r.pullAudio && (r.audioSrc == 0 || r.audioSrc == 1)) { auto pull = r.pullAudio; tc.pull48k = [pull](float* st, int n) { pull(st, n); }; }
         else if (r.audioSrc == 2) {

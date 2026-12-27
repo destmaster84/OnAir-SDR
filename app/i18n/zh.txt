@@ -16734,3 +16734,7 @@ Leave blank to match any. A call that carries a key ID uses only the keys with t
 AMBE+2 plug-in. Encrypted calls are shown as ENC and decoded only with your own key.	AMBE+2 插件。加密通话显示为 ENC，只有使用您自己的密钥才能解码。
 AMBE+2 through the mbelib you installed. Encrypted calls are decoded only with your own key.	使用您安装的 mbelib 解码 AMBE+2。加密通话只有使用您自己的密钥才能解码。
 The sound carrier is outside the capture: choose a higher sample rate.	声音载波在采集范围之外：请选择更高的采样率。
+%llu frames, %d sub-channels, %d kbit/s, %d waiting	%llu 帧，%d 个子信道，%d kbit/s，%d 帧待处理
+Empty buffer %llu times, %llu frames dropped, %llu gaps, %llu bad CRC	缓冲区排空 %llu 次，丢弃 %llu 帧，%llu 处间断，%llu 个 CRC 错误
+PFT: %llu packets repaired, %llu lost	PFT：修复 %llu 个包，丢失 %llu 个
+The input is opened when the transmission starts.	发射开始时打开输入。

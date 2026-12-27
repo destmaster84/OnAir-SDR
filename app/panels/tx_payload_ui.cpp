@@ -19,6 +19,7 @@
 #include "../ui/cjk_fonts.h"
 #include "dect2/tv/videogen.h"
 #include "dect2/tv/ts_udp_in.h"
+#include "dect2/dab/dab_eti.h"
 #include "dect2/tv/demo_ts.h"
 #include "dect2/drm/drm_xhe_enc.h"
 #include "dect2/hdr/hdr_hdc_enc.h"
@@ -620,6 +621,17 @@ void liveRds(bool running) {
     if (ImGui::InputText(tr("Radio text from a file (first line, for a now-playing script)"), wfile, sizeof wfile)) L.watchFile(wfile);
 }
 
+// The ETI / EDI input of the DAB transmitter (core: dab/dab_eti.h): what arrives
+void dabInputState(bool running) {
+    const dect2::dabin::InputStats u = dect2::dabin::lastInputStats();
+    if (!running || !u.open) { ImGui::TextDisabled("%s", tr("The input is opened when the transmission starts.")); return; }
+    ImGui::TextDisabled("%s: %s", u.address.c_str(), !u.connected ? tr("no data") : u.dec.edi ? "EDI" : "ETI");
+    ImGui::TextDisabled(tr("%llu frames, %d sub-channels, %d kbit/s, %d waiting"), (unsigned long long)u.dec.frames, u.services, u.kbps, u.queued);
+    ImGui::TextDisabled(tr("Empty buffer %llu times, %llu frames dropped, %llu gaps, %llu bad CRC"), (unsigned long long)u.underruns, (unsigned long long)u.dropped,
+                        (unsigned long long)u.discontinuities, (unsigned long long)u.dec.crcBad);
+    if (u.dec.pftRecovered || u.dec.pftLost) ImGui::TextDisabled(tr("PFT: %llu packets repaired, %llu lost"), (unsigned long long)u.dec.pftRecovered, (unsigned long long)u.dec.pftLost);
+}
+
 void dabServices(TxUi& s) {
     const auto it = s.pv.find("dab.n");
     const int k = std::max(1, std::min(4, it == s.pv.end() ? 1 : (int)it->second));   // the Services row above sets how many
@@ -705,6 +717,7 @@ void customRow(TxUi& s, const TxModeSpec& mode, const PDef& d, bool running) {
         else atvSound(s, running);
     }
     else if (k == "dab.services") dabServices(s);
+    else if (k == "dab.status") dabInputState(running);
     else if (k == "bfm.live") liveRds(running);
     else if (k == "qo100.path") {
         const char* paths[] = {tr("SSB (microphone)"), tr("DATV (DVB-S/S2 file)")};

@@ -92,7 +92,15 @@ struct TxService {
     bool live = false;
     int pty = -1;                       // this service's programme type (FIG 0/17), -1: TxConfig::pty
 };
+// The coded bits of the ensemble from somewhere else than this transmitter's own services (an ETI / EDI input, dab_eti.h)
+struct EnsembleSource {
+    virtual ~EnsembleSource() = default;
+    // the 75 * 3072 bits of the data symbols of the next transmission frame (FIC, then four CIFs), one bit per byte. false: nothing to send, the frame is silent
+    virtual bool nextBits(uint8_t* bits) = 0;
+};
+
 struct TxConfig {
+    std::shared_ptr<EnsembleSource> external;   // set: the services, labels and FIC below are not used; TII still is
     std::string ensembleLabel = "OnAir SDR DAB";
     uint16_t eid = 0xCE15;
     std::vector<TxService> services;    // empty: defaultServices()

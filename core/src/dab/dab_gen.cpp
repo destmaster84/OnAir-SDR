@@ -488,8 +488,9 @@ struct Transmitter::Impl {
     }
 
     explicit Impl(const TxConfig& c) : cfg(c) {
-        if (cfg.services.empty()) cfg.services = defaultServices();
         scale = (float)(0.2 / std::sqrt((double)kCarriers));
+        if (cfg.external) return;
+        if (cfg.services.empty()) cfg.services = defaultServices();
         utc0 = cfg.utcSeconds >= 0 ? cfg.utcSeconds : (int64_t)std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         int start = 0;
         std::vector<TxService> kept;
@@ -703,9 +704,19 @@ struct Transmitter::Impl {
     }
 
     // ---- one frame in the frequency domain: kSymbols x kTu bins
-    void makeSymbols(uint64_t m, std::vector<cf32>& z) {
+    bool makeSymbols(uint64_t m, std::vector<cf32>& z) {
         // bits of the 75 data symbols
         std::vector<uint8_t> bits((size_t)(kSymbols - 1) * 3072, 0);
+        if (cfg.external) {
+            if (!cfg.external->nextBits(bits.data())) return false;
+        } else {
+            ownBits(m, bits);
+        }
+        modulate(bits, z);
+        return true;
+    }
+
+    void ownBits(uint64_t m, std::vector<uint8_t>& bits) {
         uint8_t fibs[12][32];
         makeFibs(m, fibs);
         for (int c = 0; c < 4; c++) {                                  // the FIC: 3 FIBs per CIF, scrambled, coded, punctured
@@ -731,6 +742,9 @@ struct Transmitter::Impl {
                 for (int i = 0; i < s.bitsPerFrame; i++) dst[i] = src[delay[i & 15]][i];
             }
         }
+    }
+
+    static void modulate(const std::vector<uint8_t>& bits, std::vector<cf32>& z) {
         // DQPSK: the phase reference symbol, then every symbol is the one before times the QPSK symbol of its bits
         z.assign((size_t)kSymbols * kTu, cf32(0, 0));
         const auto& ref = phaseReferenceSymbol();
@@ -751,8 +765,8 @@ struct Transmitter::Impl {
 
     void nextFrame(std::vector<cf32>& out) {
         std::vector<cf32> z;
-        makeSymbols(frame, z);
         out.assign((size_t)kFrame, cf32(0, 0));
+        if (!makeSymbols(frame, z)) { frame++; return; }
         std::vector<cf32> t((size_t)kTu);
         // TII in the null symbol of the frames whose CIFs count 0 - 3 modulo 8 (frame m holds CIFs 4m .. 4m+3: the even frames). Every
         // active carrier takes the phase of the phase reference at that carrier, as strong as a data carrier times the transmitter's level;
